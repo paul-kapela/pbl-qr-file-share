@@ -1,9 +1,8 @@
 import { useEffect, useReducer, useRef, useState } from "preact/hooks";
-import { decodeData } from "../protocol/frames";
 import { listCameras, openCamera, stopStream, type CameraInfo } from "../io/camera";
 import { FrameDecoder } from "../io/decoder";
 import { holdWakeLock } from "../io/wakelock";
-import { RxStats } from "../m0/rx-stats";
+import { M0ReceiverEndpoint } from "../m0/endpoints";
 
 const CAMERA_KEY = "qrt.cameraId";
 
@@ -32,9 +31,9 @@ interface DecodeLoad {
 export function ReceiverTest({ onBack }: { onBack: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const decoderRef = useRef<FrameDecoder | null>(null);
-  const stats = useRef(new RxStats()).current;
+  const receiverRef = useRef<M0ReceiverEndpoint | null>(null);
+  const receiver = (receiverRef.current ??= new M0ReceiverEndpoint());
   const load = useRef<DecodeLoad>({ attempts: [], totalMs: 0, count: 0 }).current;
-  const payloadSize = useRef(0);
   const lastHit = useRef(0);
   const [cameraId, setCameraId] = useState(loadCameraId);
   const [cameras, setCameras] = useState<CameraInfo[]>([]);
@@ -66,13 +65,7 @@ export function ReceiverTest({ onBack }: { onBack: () => void }) {
           load.count++;
         },
         onDecoded(bytes, now) {
-          const r = decodeData(bytes);
-          if (r.ok) {
-            lastHit.current = now;
-            payloadSize.current = Math.max(payloadSize.current, r.frame.payload.length);
-            stats.onData(r.frame.sessionId, r.frame.chunkIndex, r.frame.payload.length, now);
-          } else if (r.error === "bad-crc") stats.onBadCrc();
-          else stats.onForeign();
+          if (receiver.onFrameDecoded(bytes, now)) lastHit.current = now;
         },
       });
       decoder.tryHarder = tryHarder;
@@ -86,7 +79,9 @@ export function ReceiverTest({ onBack }: { onBack: () => void }) {
       stopStream(stream);
       releaseWakeLock();
     };
-  }, [cameraId]);
+  }, [cameraId, receiver]);
+
+  useEffect(() => () => receiver.dispose(), [receiver]);
 
   useEffect(() => {
     if (decoderRef.current) decoderRef.current.tryHarder = tryHarder;
@@ -101,15 +96,16 @@ export function ReceiverTest({ onBack }: { onBack: () => void }) {
   load.attempts = load.attempts.filter((t) => now - t < 1000);
   const decodeMs = load.count ? load.totalMs / load.count : 0;
   const locked = now - lastHit.current < 500;
+  const receiverStats = receiver.stats().detail;
 
   const summary = [
     `QR Transfer M0 result`,
     `device: ${navigator.userAgent}`,
     `camera: ${cameras.find((c) => c.deviceId === cameraId)?.label ?? "default"}`,
-    `payload/frame: ${payloadSize.current} B, tryHarder: ${tryHarder}`,
-    `goodput: ${(stats.goodputBps / 1024).toFixed(2)} KB/s over ${((stats.lastAt - stats.firstAt) / 1000).toFixed(1)} s`,
-    `frame loss: ${(stats.lossRatio * 100).toFixed(1)}% (${stats.caught}/${stats.shown} caught)`,
-    `unique chunks: ${stats.uniqueChunks}, decoded: ${stats.decoded}, repeats: ${stats.repeats}, bad CRC: ${stats.badCrc}, foreign: ${stats.foreign}`,
+    `payload/frame: ${receiverStats.payloadBytes} B, tryHarder: ${tryHarder}`,
+    `goodput: ${receiverStats.goodputKBps} KB/s`,
+    `frame loss: ${receiverStats.lossPercent}% (${receiverStats.caught}/${receiverStats.shown} caught)`,
+    `unique chunks: ${receiverStats.uniqueChunks}, decoded: ${receiverStats.decoded}, repeats: ${receiverStats.repeats}, bad CRC: ${receiverStats.badCrc}, foreign: ${receiverStats.foreign}`,
     `decoder: ${load.attempts.length} attempts/s, ${decodeMs.toFixed(1)} ms avg`,
   ].join("\n");
 
@@ -124,10 +120,9 @@ export function ReceiverTest({ onBack }: { onBack: () => void }) {
   };
 
   const reset = () => {
-    stats.reset();
+    receiver.reset();
     load.totalMs = 0;
     load.count = 0;
-    payloadSize.current = 0;
     rerender(0);
   };
 
@@ -161,12 +156,12 @@ export function ReceiverTest({ onBack }: { onBack: () => void }) {
       {error && <p class="error">{error}</p>}
       <dl class="stats">
         <dt>Goodput</dt>
-        <dd class="hero">{(stats.goodputBps / 1024).toFixed(2)} KB/s</dd>
+        <dd class="hero">{receiverStats.goodputKBps} KB/s</dd>
         <dt>Frame loss</dt>
-        <dd>{(stats.lossRatio * 100).toFixed(1)}%</dd>
+        <dd>{receiverStats.lossPercent}%</dd>
         <dt>Unique chunks</dt>
         <dd>
-          {stats.uniqueChunks} ({payloadSize.current} B each)
+          {receiverStats.uniqueChunks} ({receiverStats.payloadBytes} B each)
         </dd>
         <dt>Decoder</dt>
         <dd>
@@ -174,7 +169,7 @@ export function ReceiverTest({ onBack }: { onBack: () => void }) {
         </dd>
         <dt>Bad CRC / foreign</dt>
         <dd>
-          {stats.badCrc} / {stats.foreign}
+          {receiverStats.badCrc} / {receiverStats.foreign}
         </dd>
       </dl>
       <div class="row">

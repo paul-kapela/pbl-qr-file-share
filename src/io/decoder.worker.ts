@@ -9,6 +9,9 @@ prepareZXingModule({
 });
 
 export interface DecodeRequest {
+  requestId?: number;
+  frameId?: number;
+  epoch?: number;
   width: number;
   height: number;
   pixels: ArrayBuffer;
@@ -16,12 +19,15 @@ export interface DecodeRequest {
 }
 
 export interface DecodeResponse {
+  requestId?: number;
+  frameId?: number;
+  epoch?: number;
   bytes: Uint8Array | null;
   ms: number;
 }
 
 self.onmessage = async (e: MessageEvent<DecodeRequest>) => {
-  const { width, height, pixels, tryHarder } = e.data;
+  const { width, height, pixels, tryHarder, requestId, frameId, epoch } = e.data;
   const t0 = performance.now();
   let bytes: Uint8Array | null = null;
   try {
@@ -35,7 +41,7 @@ self.onmessage = async (e: MessageEvent<DecodeRequest>) => {
   } catch (err) {
     console.error("[decoder]", err);
   }
-  const msg: DecodeResponse = { bytes, ms: performance.now() - t0 };
+  const msg: DecodeResponse = { requestId, frameId, epoch, bytes, ms: performance.now() - t0 };
   // Typed via the DOM lib; at runtime `self` is the worker scope.
   (self as unknown as Worker).postMessage(msg, bytes ? [bytes.buffer] : []);
 };

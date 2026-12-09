@@ -1,0 +1,11 @@
+.debug-loopback { max-width: 1200px; margin: 0 auto; padding: 24px 16px; display: flex; flex-direction: column; gap: 20px; }
+.debug-header { display: flex; flex-direction: column; gap: 10px; }
+.debug-header h2, .debug-header p { margin: 0; }
+.debug-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; align-items: end; padding: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+.debug-panes, .debug-stats-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.debug-pane, .debug-details { min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--card); }
+.debug-pane h3, .debug-details h3 { margin: 0 0 12px; }
+.debug-qr { display: block; width: 100%; aspect-ratio: 1; background: #fff; image-rendering: pixelated; }
+.debug-placeholder { display: grid; place-items: center; width: 100%; aspect-ratio: 1; padding: 24px; text-align: center; color: var(--muted); background: color-mix(in srgb, var(--bg) 70%, var(--card)); border: 2px dashed var(--border); border-radius: 8px; }
+.debug-label { min-height: 2.9em; margin: 10px 0 0; }
+@media (max-width: 680px) { .debug-panes, .debug-stats-grid { grid-template-columns: 1fr; } }

@@ -1,23 +1,15 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { encodeData } from "../protocol/frames";
 import { drawQr, encodeQr } from "../io/qr-render";
 import { holdWakeLock } from "../io/wakelock";
 import { PROFILES } from "../m0/profiles";
+import { M0SenderEndpoint } from "../m0/endpoints";
+import { randomPayload } from "../m0/payload";
 
 const TEST_SIZE = 1024 * 1024;
 
-function randomBytes(n: number): Uint8Array {
-  const out = new Uint8Array(n);
-  // getRandomValues fills at most 64 KiB per call.
-  for (let i = 0; i < n; i += 65536) crypto.getRandomValues(out.subarray(i, Math.min(n, i + 65536)));
-  return out;
-}
-
 interface Running {
-  data: Uint8Array;
-  chunkSize: number;
   chunkCount: number;
-  sessionId: number;
+  endpoint: M0SenderEndpoint;
 }
 
 interface LiveStats {
@@ -39,39 +31,40 @@ export function SenderTest({ onBack }: { onBack: () => void }) {
 
   const start = async () => {
     setError(null);
-    const data = file ? new Uint8Array(await file.arrayBuffer()) : randomBytes(TEST_SIZE);
+    const data = file ? new Uint8Array(await file.arrayBuffer()) : randomPayload(TEST_SIZE);
     if (data.length === 0) return setError("The file is empty.");
     const sessionId = crypto.getRandomValues(new Uint32Array(1))[0];
-    setRun({ data, chunkSize: profile.chunkSize, chunkCount: Math.ceil(data.length / profile.chunkSize), sessionId });
+    setRun({
+      chunkCount: Math.ceil(data.length / profile.chunkSize),
+      endpoint: new M0SenderEndpoint({ data, profile, fps, sessionId }),
+    });
   };
 
   useEffect(() => {
     if (!run) return;
     const releaseWakeLock = holdWakeLock();
-    const interval = 1000 / fps;
-    let index = -1;
+    let index = 0;
     let loops = 0;
-    let lastSwitch = -Infinity;
+    let lastDisplayId = -1;
     let shownTimes: number[] = [];
     let renderTotal = 0;
     let renders = 0;
     let raf = 0;
 
     const show = (now: number) => {
-      const next = (index + 1) % run.chunkCount;
-      if (next === 0 && index >= 0) loops++;
+      run.endpoint.tick(now);
+      const frame = run.endpoint.currentFrame();
+      if (frame.kind !== "qr" || frame.displayId === lastDisplayId) return true;
+      const next = Number(run.endpoint.stats().detail.chunk) - 1;
+      if (next === 0 && lastDisplayId >= 0) loops++;
       index = next;
+      lastDisplayId = frame.displayId;
       const t0 = performance.now();
-      const start = index * run.chunkSize;
-      const bytes = encodeData({
-        sessionId: run.sessionId,
-        chunkIndex: index,
-        payload: run.data.subarray(start, start + run.chunkSize),
-      });
       try {
-        drawQr(canvasRef.current!, encodeQr(bytes, profile.version, profile.ecl));
+        drawQr(canvasRef.current!, encodeQr(frame.bytes, frame.version, frame.ecl));
       } catch (err) {
         setError(String(err));
+        run.endpoint.dispose();
         setRun(null);
         return false;
       }
@@ -82,11 +75,7 @@ export function SenderTest({ onBack }: { onBack: () => void }) {
     };
 
     const loop = (now: number) => {
-      // 1 ms tolerance absorbs vsync jitter; resync instead of bursting if we fell far behind.
-      if (now - lastSwitch >= interval - 1) {
-        lastSwitch = now - lastSwitch > 2 * interval ? now : lastSwitch + interval;
-        if (!show(now)) return;
-      }
+      if (!show(now)) return;
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
@@ -103,8 +92,9 @@ export function SenderTest({ onBack }: { onBack: () => void }) {
       cancelAnimationFrame(raf);
       clearInterval(statsTimer);
       releaseWakeLock();
+      run.endpoint.dispose();
     };
-  }, [run, fps, profile]);
+  }, [run]);
 
   if (run) {
     return (
@@ -115,7 +105,7 @@ export function SenderTest({ onBack }: { onBack: () => void }) {
             chunk {live.index + 1}/{run.chunkCount} · loop {live.loops} · {live.fps} fps (target {fps}) · render{" "}
             {live.renderMs.toFixed(1)} ms
           </span>
-          <button onClick={() => setRun(null)}>Stop</button>
+          <button onClick={() => { run.endpoint.dispose(); setRun(null); }}>Stop</button>
         </div>
       </main>
     );

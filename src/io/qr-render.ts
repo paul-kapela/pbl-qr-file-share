@@ -6,6 +6,13 @@ export interface QrMatrix {
   data: Uint8Array;
 }
 
+/** A device-independent, opaque RGBA raster of a QR code. */
+export interface RasterizedQr {
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
+}
+
 const QUIET_ZONE = 4;
 
 /**
@@ -18,6 +25,43 @@ export function encodeQr(bytes: Uint8Array, version: number | undefined, ecl: QR
     errorCorrectionLevel: ecl,
   });
   return { size: qr.modules.size, data: qr.modules.data };
+}
+
+/**
+ * Renders a QR matrix into canonical pixels. This is intentionally separate
+ * from drawQr so an in-memory transport can decode exactly what it displays.
+ */
+export function rasterizeQr(qr: QrMatrix, targetPx = 512): RasterizedQr {
+  const total = qr.size + QUIET_ZONE * 2;
+  const scale = Math.max(1, Math.floor(targetPx / total));
+  const width = total * scale;
+  const rgba = new Uint8ClampedArray(width * width * 4).fill(255);
+
+  for (let r = 0; r < qr.size; r++) {
+    for (let c = 0; c < qr.size; c++) {
+      if (!qr.data[r * qr.size + c]) continue;
+      const x0 = (c + QUIET_ZONE) * scale;
+      const y0 = (r + QUIET_ZONE) * scale;
+      for (let y = y0; y < y0 + scale; y++) {
+        for (let x = x0; x < x0 + scale; x++) {
+          const offset = (y * width + x) * 4;
+          rgba[offset] = 0;
+          rgba[offset + 1] = 0;
+          rgba[offset + 2] = 0;
+        }
+      }
+    }
+  }
+  return { width, height: width, rgba };
+}
+
+/** Draws a canonical raster without changing its pixels through CSS scaling. */
+export function drawRaster(canvas: HTMLCanvasElement, raster: RasterizedQr): void {
+  if (canvas.width !== raster.width || canvas.height !== raster.height) {
+    canvas.width = raster.width;
+    canvas.height = raster.height;
+  }
+  canvas.getContext("2d")!.putImageData(new ImageData(raster.rgba, raster.width, raster.height), 0, 0);
 }
 
 /**
