@@ -87,3 +87,19 @@ select { padding: 8px; border-radius: 8px; border: 1px solid var(--border); back
   background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin: 0;
   user-select: all;
 }
+
+.loopback { max-width: 1100px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+.loopback h2, .loopback h3 { margin: 0; }
+.loopback .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 16px; align-items: end; }
+.devices { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.device {
+  display: flex; flex-direction: column; gap: 8px; padding: 16px;
+  background: var(--card); border: 1px solid var(--border); border-radius: 12px; min-width: 0;
+}
+.device p { margin: 0; overflow-wrap: anywhere; }
+.device .state { font-weight: 600; font-variant: small-caps; }
+.device progress { width: 100%; }
+.device .offer { padding: 12px; border: 1px solid var(--accent); border-radius: 8px; display: flex; flex-direction: column; gap: 8px; }
+.small { font-size: 0.8rem; }
+/* Same rule as the sender screen: QR codes stay black on white in every theme. */
+.qr-box { width: 100%; aspect-ratio: 1; background: #fff; image-rendering: pixelated; border-radius: 8px; }

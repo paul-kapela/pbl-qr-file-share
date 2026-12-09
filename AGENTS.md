@@ -4,7 +4,7 @@ Handoff for coding agents (and humans) working on this repo.
 
 ## What this is
 
-A browser app that transfers a file between two devices using **only screens and cameras**. The sender shows a stream of QR codes. The receiver reads them with its camera and answers with its own small QR codes (accept, status/heartbeat, result). There is no network transport of file data.
+A browser app that transfers a file between two devices using **only screens and cameras**. The sender shows a stream of QR codes. The receiver reads them with its camera and answers with its own small QR codes (accept, an ACK for every data frame, result). There is no network transport of file data.
 
 University project (PBL English classes, Warsaw University of Technology).
 
@@ -20,7 +20,9 @@ If code and docs disagree, ask. Don't silently "fix" either one. When you change
 ## Current status
 
 - **M0 (one-way speed test) is built**: Send screen loops DATA frames. Receive screen decodes them and measures KB/s and frame loss.
-- **Not built yet**: INVITE/ACCEPT/STATUS/RESULT/ABORT frames, sender/receiver state machines, retransmission, `dev/loopback` page, PWA. That is M1–M3 in `docs/design.md` §10.
+- **M1 (full protocol in simulation) is built**: all frame types with CRC (`src/protocol/frames.ts`), stop-and-wait sender/receiver sessions (`src/session/`), simulated camera link (`src/dev/sim.ts`), lossy-channel tests (`tests/session.test.ts`) and the **Loopback (dev)** page on the home screen.
+- **Not built yet**: wiring sessions to the real camera and screen (M2), PWA and deploy (M3). See `docs/design.md` §10.
+- **Open question**: stop-and-wait runs at about 2.5–6 KB/s in simulation, below NFR-1. M2 measurements decide whether to batch ACKs (`docs/requirements.md` §8, design §11).
 - Real-device M0 measurements decide the default QR profile (`src/m0/profiles.ts`). Check with the team whether they exist before tuning speed.
 
 ## Commands
@@ -37,9 +39,10 @@ npm run build             # tsc --noEmit + vite build: run before saying you're 
 
 ```
 src/protocol/  frame codec, CRC-32, constants   (pure TS, no DOM, no timers)
-src/session/   sender/receiver state machines   (planned M1; pure, time passed in as `now`)
+src/session/   sender/receiver state machines   (pure, time passed in as `now`, SHA-256 computed by the caller)
 src/io/        camera, decoder worker, QR rendering, wake lock   (browser APIs live only here)
 src/m0/        speed-test helpers (profiles, receiver stats)
+src/dev/       simulated camera link + loopback page (dev only)
 src/ui/        Preact screens
 tests/         Vitest
 ```
@@ -50,7 +53,8 @@ tests/         Vitest
 ## Protocol invariants (see design §4)
 
 - Byte 0: high nibble `0xA` (ours), low nibble protocol version (`PROTOCOL_VERSION` in `src/protocol/constants.ts`). Byte 1: frame type. Bytes 2–5: session ID. Integers are big-endian.
-- DATA frames carry a CRC-32 over everything except the CRC field. Never drop the CRC: camera frames can mix two QR codes.
+- Every frame carries a CRC-32: DATA after its chunk index, all other frames as a 4-byte trailer. Never drop it: camera frames can mix two QR codes.
+- Stop-and-wait: the sender changes the DATA frame only on an ACK whose `dataCrc` matches the shown frame. Don't add a frame-rate timer to the sender.
 - A breaking frame-format change bumps `PROTOCOL_VERSION`.
 - Every profile's full DATA frame must fit its QR version. `tests/protocol.test.ts` checks this, so keep it passing when editing `profiles.ts`.
 
