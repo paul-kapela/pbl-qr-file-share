@@ -8,8 +8,11 @@ export interface QrMatrix {
 
 const QUIET_ZONE = 4;
 
-/** Encodes raw bytes as a byte-mode QR with a fixed version and error-correction level. Throws if the data does not fit. */
-export function encodeQr(bytes: Uint8Array, version: number, ecl: QRCodeErrorCorrectionLevel): QrMatrix {
+/**
+ * Encodes raw bytes as a byte-mode QR. With a version it is fixed (throws if the data does not fit);
+ * without one the smallest version that fits is used.
+ */
+export function encodeQr(bytes: Uint8Array, version: number | undefined, ecl: QRCodeErrorCorrectionLevel): QrMatrix {
   const qr = QRCode.create([{ mode: "byte", data: bytes }], {
     version,
     errorCorrectionLevel: ecl,
