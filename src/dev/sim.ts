@@ -1,7 +1,8 @@
 /**
- * Simulated screen → camera link for tests and the loopback page. Pure: time
- * comes in as `now`, randomness from an injected seeded generator.
+ * Simulated screen → camera link for pure session tests. Time comes in as
+ * `now`, randomness from an injected seeded generator.
  */
+import { capturePlan, damageFrame } from "./link-impairment";
 
 export interface LinkOptions {
   /** Chance a camera frame decodes nothing (blur, glare, missed frame). */
@@ -52,14 +53,8 @@ export class SimLink {
     this.nextCapture = Math.max(this.nextCapture + 1000 / this.opts.cameraFps, now);
     const seen = this.shownAt(now - this.opts.latencyMs);
     if (!seen || this.blocked) return null;
-    const roll = this.rand();
-    if (roll < this.opts.loss) return null;
-    const out = seen.slice();
-    if (roll < this.opts.loss + this.opts.corrupt) {
-      const bit = Math.floor(this.rand() * out.length * 8);
-      out[bit >> 3] ^= 1 << (bit & 7);
-    }
-    return out;
+    const plan = capturePlan(this.opts, this.rand);
+    return plan ? (plan.damaged ? damageFrame(seen, this.rand) : seen.slice()) : null;
   }
 
   private shownAt(t: number): Uint8Array | null {

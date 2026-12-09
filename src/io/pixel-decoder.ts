@@ -46,6 +46,11 @@ export class PixelDecoder {
 
   /** Returns false when the previous QR is still being decoded. */
   decode(raster: RasterizedQr): boolean {
+    return this.decodePixels(raster.width, raster.height, raster.rgba);
+  }
+
+  /** Returns false when the previous image is still being decoded. */
+  decodePixels(width: number, height: number, rgba: Uint8ClampedArray): boolean {
     if (this.disposed || this.failed) return false;
     if (this.busy) {
       this.values.droppedBusy++;
@@ -54,13 +59,13 @@ export class PixelDecoder {
     this.busy = true;
     this.activeId = ++this.requestId;
     // Transfer a copy: the UI keeps the original pixels for the visible QR.
-    const pixels = raster.rgba.slice().buffer;
+    const pixels = rgba.slice().buffer;
     const request: DecodeRequest = {
       requestId: this.activeId,
       frameId: this.activeId,
       epoch: 0,
-      width: raster.width,
-      height: raster.height,
+      width,
+      height,
       pixels,
       tryHarder: this.tryHarder,
     };
@@ -76,6 +81,10 @@ export class PixelDecoder {
 
   stats(): Readonly<PixelDecodeStats> {
     return { ...this.values };
+  }
+
+  get isBusy(): boolean {
+    return this.busy;
   }
 
   dispose(): void {

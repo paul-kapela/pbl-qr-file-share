@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { AbortReason, FrameType } from "../src/protocol/constants";
-import { encodeControl, encodeData } from "../src/protocol/frames";
+import { dataFrameCrc, encodeControl, encodeData } from "../src/protocol/frames";
 import { SenderSession } from "../src/session/sender";
-import { ReceiverSession } from "../src/session/receiver";
+import { MAX_RECEIVE_BYTES, ReceiverSession } from "../src/session/receiver";
 import { DEFAULT_LINK, SimLink, seededRandom, stepPair, type LinkOptions } from "../src/dev/sim";
 
 const STEP = 1000 / 120;
@@ -222,5 +222,113 @@ describe("handshake", () => {
 
   it("rejects empty files", () => {
     expect(() => new SenderSession({ name: "e", bytes: new Uint8Array(0), sha256: new Uint8Array(32) }, { chunkSize: 100, randomU32: () => 1 }, 0)).toThrow();
+  });
+
+  it("rejects an oversized invite before allocating receiver storage", () => {
+    const r = new ReceiverSession();
+    r.onFrameDecoded(encodeControl({
+      type: FrameType.Invite,
+      sessionId: 1,
+      fileSize: MAX_RECEIVE_BYTES + 1,
+      chunkSize: 1250,
+      chunkCount: Math.ceil((MAX_RECEIVE_BYTES + 1) / 1250),
+      sha256: new Uint8Array(32),
+      name: "too-large.bin",
+    }), 0);
+    expect(r.state).toBe("scanning");
+  });
+});
+
+describe("transfer statistics", () => {
+  it("uses payload-only sender timing and freezes it after the final ACK", async () => {
+    const bytes = new Uint8Array(20);
+    const sender = new SenderSession(
+      { name: "stats.bin", bytes, sha256: await sha256(bytes) },
+      { chunkSize: 10, randomU32: () => 9 },
+      0,
+    );
+    sender.onFrameDecoded(encodeControl({ type: FrameType.Accept, sessionId: 9 }), 100);
+    sender.onFrameDecoded(encodeControl({ type: FrameType.Ack, sessionId: 9, chunkIndex: 0, dataCrc: dataFrameCrc(sender.currentFrame()!) }), 200);
+    expect(sender.progress(200)).toMatchObject({ chunks: 1, bytes: 10, elapsedMs: 100, averageBps: 100, percent: 50, etaS: 0.1 });
+    sender.onFrameDecoded(encodeControl({ type: FrameType.Ack, sessionId: 9, chunkIndex: 1, dataCrc: dataFrameCrc(sender.currentFrame()!) }), 300);
+    expect(sender.progress(10_000)).toMatchObject({ chunks: 2, bytes: 20, elapsedMs: 200, averageBps: 100, complete: true, etaS: null });
+    sender.onFrameDecoded(encodeControl({ type: FrameType.Result, sessionId: 9, ok: true }), 10_000);
+    expect(sender.summary?.progress).toMatchObject({ bytes: 20, elapsedMs: 200, averageBps: 100, complete: true });
+  });
+
+  it("starts receiver timing at acceptance and preserves an aborted partial summary", () => {
+    const receiver = new ReceiverSession();
+    receiver.onFrameDecoded(encodeControl({
+      type: FrameType.Invite,
+      sessionId: 1,
+      fileSize: 20,
+      chunkSize: 10,
+      chunkCount: 2,
+      sha256: new Uint8Array(32),
+      name: "stats.bin",
+    }), 0);
+    receiver.accept(100);
+    receiver.onFrameDecoded(encodeData({ sessionId: 1, chunkIndex: 0, payload: new Uint8Array(10) }), 200);
+    expect(receiver.progress(200)).toMatchObject({ chunks: 1, bytes: 10, elapsedMs: 100, averageBps: 100, percent: 50, etaS: 0.1 });
+    receiver.abort(AbortReason.Cancelled, 250);
+    expect(receiver.progress(250).bytes).toBe(0); // FR-C6 data was discarded
+    expect(receiver.summary).toMatchObject({ outcome: { kind: "aborted", reason: AbortReason.Cancelled, byPeer: false }, progress: { chunks: 1, bytes: 10, elapsedMs: 150, averageBps: 66.66666666666667 } });
+  });
+
+  it("freezes receiver speed when the final unique DATA chunk arrives", () => {
+    const receiver = new ReceiverSession();
+    receiver.onFrameDecoded(encodeControl({
+      type: FrameType.Invite,
+      sessionId: 1,
+      fileSize: 10,
+      chunkSize: 10,
+      chunkCount: 1,
+      sha256: new Uint8Array(32),
+      name: "stats.bin",
+    }), 0);
+    receiver.accept(100);
+    receiver.onFrameDecoded(encodeData({ sessionId: 1, chunkIndex: 0, payload: new Uint8Array(10) }), 300);
+    expect(receiver.progress(10_000)).toMatchObject({ bytes: 10, elapsedMs: 200, averageBps: 50, complete: true, etaS: null });
+  });
+
+  it("resets sender diagnostics and the previous summary at the next ACCEPT", async () => {
+    const bytes = new Uint8Array(20);
+    const sender = new SenderSession(
+      { name: "stats.bin", bytes, sha256: await sha256(bytes) },
+      { chunkSize: 10, randomU32: () => 9, abortShowMs: 0 },
+      0,
+    );
+    sender.onFrameDecoded(encodeControl({ type: FrameType.Accept, sessionId: 9 }), 10);
+    sender.onFrameDecoded(encodeControl({ type: FrameType.Ack, sessionId: 9, chunkIndex: 0, dataCrc: 0 }), 20);
+    expect(sender.stats.badAcks).toBe(1);
+    sender.abort(AbortReason.Cancelled, 30);
+    expect(sender.summary).not.toBeNull();
+    sender.tick(30);
+    sender.onFrameDecoded(encodeControl({ type: FrameType.Accept, sessionId: sender.sessionId }), 40);
+    expect(sender.stats).toEqual({ acks: 0, badAcks: 0, dataShown: 1 });
+    expect(sender.summary).toBeNull();
+  });
+
+  it("resets receiver diagnostics and the previous summary at the next acceptance", () => {
+    const receiver = new ReceiverSession();
+    const invite = (sessionId: number) => encodeControl({
+      type: FrameType.Invite,
+      sessionId,
+      fileSize: 10,
+      chunkSize: 10,
+      chunkCount: 1,
+      sha256: new Uint8Array(32),
+      name: "stats.bin",
+    });
+    receiver.onFrameDecoded(invite(1), 0);
+    receiver.accept(1);
+    receiver.onFrameDecoded(encodeData({ sessionId: 1, chunkIndex: 0, payload: new Uint8Array(10) }), 2);
+    expect(receiver.stats.dataRead).toBe(1);
+    receiver.abort(AbortReason.Cancelled, 3);
+    receiver.reset();
+    receiver.onFrameDecoded(invite(2), 4);
+    receiver.accept(5);
+    expect(receiver.stats).toEqual({ dataRead: 0, repeats: 0, badCrc: 0 });
+    expect(receiver.summary).toBeNull();
   });
 });

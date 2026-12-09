@@ -1,184 +1,129 @@
 import { useEffect, useReducer, useRef, useState } from "preact/hooks";
-import { listCameras, openCamera, stopStream, type CameraInfo } from "../io/camera";
-import { FrameDecoder } from "../io/decoder";
+import { AbortReason } from "../protocol/constants";
 import { holdWakeLock } from "../io/wakelock";
-import { M0ReceiverEndpoint } from "../m0/endpoints";
+import { PROFILES } from "../m0/profiles";
+import { TIMEOUT_PRESETS, WARN_FILE_BYTES } from "../session/limits";
+import { ReceiverSession } from "../session/receiver";
+import { SessionQr } from "./SessionQr";
+import { Diagnostics, TransferStats, decoderDetails } from "./TransferStats";
+import { useCameraLink } from "./useCameraLink";
 
-const CAMERA_KEY = "qrt.cameraId";
 
-function loadCameraId(): string | undefined {
-  try {
-    return localStorage.getItem(CAMERA_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
+async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>));
 }
 
-function saveCameraId(id: string): void {
-  try {
-    localStorage.setItem(CAMERA_KEY, id);
-  } catch {
-    /* storage unavailable: just don't remember */
-  }
-}
-
-interface DecodeLoad {
-  attempts: number[];
-  totalMs: number;
-  count: number;
+function safeName(name: string): string {
+  const cleaned = name.replace(/[\u0000-\u001f\u007f-\u009f/\\<>:"|?*\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim().replace(/^\.+|\.+$/g, "");
+  return cleaned && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(cleaned) ? cleaned : "received-file";
 }
 
 export function ReceiverTest({ onBack }: { onBack: () => void }) {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const decoderRef = useRef<FrameDecoder | null>(null);
-  const receiverRef = useRef<M0ReceiverEndpoint | null>(null);
-  const receiver = (receiverRef.current ??= new M0ReceiverEndpoint());
-  const load = useRef<DecodeLoad>({ attempts: [], totalMs: 0, count: 0 }).current;
-  const lastHit = useRef(0);
-  const [cameraId, setCameraId] = useState(loadCameraId);
-  const [cameras, setCameras] = useState<CameraInfo[]>([]);
-  const [tryHarder, setTryHarder] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  const [timeoutMs, setTimeoutMs] = useState(5000);
+  const [session, setSession] = useState(() => new ReceiverSession({ timeoutMs }));
+  const sessionRef = useRef(session);
+  const [download, setDownload] = useState<string | null>(null);
+  const [downloadName, setDownloadName] = useState("received-file");
+  const [hashing, setHashing] = useState(false);
+  const [, refresh] = useReducer((value: number) => value + 1, 0);
+  const hashEpoch = useRef(0);
+  sessionRef.current = session;
+  const profile = PROFILES.find((candidate) => candidate.id === "balanced")!;
+
+  const camera = useCameraLink(
+    (bytes, now) => { sessionRef.current.onFrameDecoded(bytes, now); refresh(0); },
+    () => { sessionRef.current.abort(AbortReason.TabHidden, performance.now()); refresh(0); },
+    () => { sessionRef.current.abort(AbortReason.CameraLost, performance.now()); refresh(0); },
+  );
 
   useEffect(() => {
-    let stream: MediaStream | null = null;
-    let cancelled = false;
-    const releaseWakeLock = holdWakeLock();
-    (async () => {
-      try {
-        stream = await openCamera(cameraId);
-      } catch (err) {
-        if (cameraId) return setCameraId(undefined); // remembered camera is gone, fall back to default
-        return setError(`Camera unavailable: ${err}`);
+    const release = holdWakeLock();
+    let raf = 0;
+    let lastUi = 0;
+    const loop = (now: number) => {
+      session.tick(now);
+      if (session.state === "verifying" && !hashing) {
+        const bytes = session.assembled();
+        if (bytes) {
+          const token = ++hashEpoch.current;
+          setHashing(true);
+          void sha256(bytes).then((digest) => {
+            if (token === hashEpoch.current && sessionRef.current === session && session.state === "verifying") {
+              session.onHashComputed(digest, performance.now());
+              const saved = session.savedFile();
+              if (saved) {
+                setDownload((previous) => {
+                  if (previous) URL.revokeObjectURL(previous);
+                  return URL.createObjectURL(new Blob([saved as Uint8Array<ArrayBuffer>], { type: "application/octet-stream" }));
+                });
+                setDownloadName(safeName(session.offer?.name ?? "received-file"));
+              }
+              refresh(0);
+            }
+            if (token === hashEpoch.current) setHashing(false);
+          }).catch(() => {
+            if (token === hashEpoch.current && sessionRef.current === session) {
+              session.abort(AbortReason.ChecksumFailed, performance.now());
+              setHashing(false);
+              refresh(0);
+            }
+          });
+        }
       }
-      if (cancelled) return stopStream(stream);
-      const video = videoRef.current!;
-      video.srcObject = stream;
-      await video.play().catch(() => {});
-      setCameras(await listCameras());
-      const decoder = new FrameDecoder(video, {
-        onAttempt(ms) {
-          load.attempts.push(performance.now());
-          load.totalMs += ms;
-          load.count++;
-        },
-        onDecoded(bytes, now) {
-          if (receiver.onFrameDecoded(bytes, now)) lastHit.current = now;
-        },
-      });
-      decoder.tryHarder = tryHarder;
-      decoder.start();
-      decoderRef.current = decoder;
-    })();
-    return () => {
-      cancelled = true;
-      decoderRef.current?.dispose();
-      decoderRef.current = null;
-      stopStream(stream);
-      releaseWakeLock();
+      if (now - lastUi >= 150) { lastUi = now; refresh(0); }
+      raf = requestAnimationFrame(loop);
     };
-  }, [cameraId, receiver]);
+    raf = requestAnimationFrame(loop);
+    return () => { cancelAnimationFrame(raf); release(); };
+  }, [session, hashing]);
 
-  useEffect(() => () => receiver.dispose(), [receiver]);
-
-  useEffect(() => {
-    if (decoderRef.current) decoderRef.current.tryHarder = tryHarder;
-  }, [tryHarder]);
-
-  useEffect(() => {
-    const t = setInterval(rerender, 500);
-    return () => clearInterval(t);
-  }, []);
-
-  const now = performance.now();
-  load.attempts = load.attempts.filter((t) => now - t < 1000);
-  const decodeMs = load.count ? load.totalMs / load.count : 0;
-  const locked = now - lastHit.current < 500;
-  const receiverStats = receiver.stats().detail;
-
-  const summary = [
-    `QR Transfer M0 result`,
-    `device: ${navigator.userAgent}`,
-    `camera: ${cameras.find((c) => c.deviceId === cameraId)?.label ?? "default"}`,
-    `payload/frame: ${receiverStats.payloadBytes} B, tryHarder: ${tryHarder}`,
-    `goodput: ${receiverStats.goodputKBps} KB/s`,
-    `frame loss: ${receiverStats.lossPercent}% (${receiverStats.caught}/${receiverStats.shown} caught)`,
-    `unique chunks: ${receiverStats.uniqueChunks}, decoded: ${receiverStats.decoded}, repeats: ${receiverStats.repeats}, bad CRC: ${receiverStats.badCrc}, foreign: ${receiverStats.foreign}`,
-    `decoder: ${load.attempts.length} attempts/s, ${decodeMs.toFixed(1)} ms avg`,
-  ].join("\n");
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(summary);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      setError("Clipboard not available. Select the text below and copy it.");
-    }
-  };
+  useEffect(() => () => { if (download) URL.revokeObjectURL(download); }, [download]);
+  useEffect(() => () => { hashEpoch.current++; }, []);
 
   const reset = () => {
-    receiver.reset();
-    load.totalMs = 0;
-    load.count = 0;
-    rerender(0);
+    hashEpoch.current++;
+    setHashing(false);
+    if (download) URL.revokeObjectURL(download);
+    setDownload(null);
+    session.reset();
+    refresh(0);
   };
-
+  const changeTimeout = (value: number) => {
+    if (session.state !== "scanning") return;
+    hashEpoch.current++;
+    setTimeoutMs(value);
+    setSession(new ReceiverSession({ timeoutMs: value }));
+  };
+  const now = performance.now();
+  const progress = session.progress(now);
+  const active = session.state !== "scanning" && session.state !== "confirming" && session.state !== "done" && session.state !== "aborted";
   return (
-    <main class="panel receiver">
-      <button class="link" onClick={onBack}>
-        ← Back
-      </button>
-      <div class={`preview ${locked ? "locked" : ""}`}>
-        <video ref={videoRef} playsInline muted />
-      </div>
-      <div class="row">
-        <select
-          value={cameraId ?? ""}
-          onChange={(e) => {
-            const id = e.currentTarget.value;
-            saveCameraId(id);
-            setCameraId(id || undefined);
-          }}
-        >
-          <option value="">Default camera</option>
-          {cameras.map((c) => (
-            <option value={c.deviceId}>{c.label}</option>
-          ))}
-        </select>
-        <label class="inline">
-          <input type="checkbox" checked={tryHarder} onChange={(e) => setTryHarder(e.currentTarget.checked)} />
-          tryHarder
-        </label>
-      </div>
-      {error && <p class="error">{error}</p>}
-      <dl class="stats">
-        <dt>Goodput</dt>
-        <dd class="hero">{receiverStats.goodputKBps} KB/s</dd>
-        <dt>Frame loss</dt>
-        <dd>{receiverStats.lossPercent}%</dd>
-        <dt>Unique chunks</dt>
-        <dd>
-          {receiverStats.uniqueChunks} ({receiverStats.payloadBytes} B each)
-        </dd>
-        <dt>Decoder</dt>
-        <dd>
-          {load.attempts.length}/s, {decodeMs.toFixed(1)} ms
-        </dd>
-        <dt>Bad CRC / foreign</dt>
-        <dd>
-          {receiverStats.badCrc} / {receiverStats.foreign}
-        </dd>
-      </dl>
-      <div class="row">
-        <button onClick={reset}>Reset</button>
-        <button class="primary" onClick={copy}>
-          {copied ? "Copied" : "Copy results"}
-        </button>
-      </div>
-      <pre class="summary">{summary}</pre>
+    <main class="transfer">
+      <header class="transfer-header"><button class="link" onClick={() => {
+        if (active || session.state === "confirming") {
+          hashEpoch.current++;
+          session.cancel(performance.now());
+          refresh(0);
+          return;
+        }
+        onBack();
+      }}>← Back</button><div><h2>Receive file</h2><p class="muted">Point the front camera at the sender's QR code.</p></div></header>
+      <section class="transfer-stage">
+        <div class="qr-stage"><SessionQr frame={session.currentFrame()} profile={profile} className="transfer-qr" /></div>
+        <div class={`camera-stage ${camera.locked ? "locked" : ""}`}><video ref={camera.videoRef} playsInline muted /><small>{camera.locked ? "QR detected" : "Looking for sender QR"}</small></div>
+        <section class="transfer-status">
+          <b>{session.state}{hashing ? " · verifying file…" : ""}</b>
+          {session.state === "confirming" && session.offer && <div class="offer"><p>Receive <b>{safeName(session.offer.name)}</b> ({(session.offer.fileSize / 1024 / 1024).toFixed(2)} MB)?</p>{session.offer.fileSize > WARN_FILE_BYTES && <p class="muted">Large transfer: this may be slow.</p>}<div class="row"><button class="primary" onClick={() => { session.accept(performance.now()); refresh(0); }}>Accept</button><button onClick={() => { session.decline(performance.now()); refresh(0); }}>Decline</button></div></div>}
+          <progress max={progress.totalChunks || 1} value={progress.chunks} />
+          <TransferStats progress={progress} summary={session.summary} role="receiver" timeoutMs={timeoutMs} />
+          <Diagnostics title="Receiver diagnostics" values={{ "DATA read": session.stats.dataRead, repeats: session.stats.repeats, "bad CRC": session.stats.badCrc }} />
+          <Diagnostics title="Camera decoder diagnostics" values={decoderDetails(camera.decoderStats)} />
+          {session.versionMismatch && <p class="error">The other device uses a different protocol version.</p>}
+          {camera.error && <p class="error">{camera.error}</p>}
+          <div class="row">{active && <button onClick={() => { session.cancel(performance.now()); refresh(0); }}>Cancel transfer</button>}{(session.state === "done" || session.state === "aborted") && <button onClick={reset}>Receive another</button>}{download && session.savedFile() && <a href={download} download={downloadName}>Save file</a>}<button onClick={camera.retry}>Retry camera</button></div>
+        </section>
+      </section>
+      <section class="camera-settings"><label>Camera<select disabled={active} value={camera.cameraId ?? ""} onChange={(event) => camera.setCamera(event.currentTarget.value || undefined)}><option value="">Default front camera</option>{camera.cameras.map((item) => <option value={item.deviceId}>{item.label}</option>)}</select></label><label>Heartbeat timeout<select disabled={session.state !== "scanning"} value={timeoutMs} onChange={(event) => changeTimeout(Number(event.currentTarget.value))}>{TIMEOUT_PRESETS.map((value) => <option value={value}>{value / 1000} seconds</option>)}</select></label><label class="inline"><input type="checkbox" checked={camera.tryHarder} onChange={(event) => camera.setTryHarder(event.currentTarget.checked)} />Try harder</label></section>
     </main>
   );
 }

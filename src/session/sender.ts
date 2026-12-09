@@ -1,6 +1,7 @@
 import { AbortReason, FrameType } from "../protocol/constants";
 import { dataFrameCrc, decodeFrame, encodeControl, encodeData } from "../protocol/frames";
-import { DEFAULT_TIMINGS, rateAndEta, type Outcome, type Progress, type Timings } from "./common";
+import { DEFAULT_TIMINGS, transferProgress, transferSummary, type Outcome, type TransferProgress, type TransferSummary, type Timings } from "./common";
+import { MAX_FILE_BYTES } from "./limits";
 
 export interface SenderFile {
   name: string;
@@ -38,6 +39,8 @@ export class SenderSession {
   sessionId = 0;
   /** How the last transfer ended. Kept after returning to the invite so the UI can show it. */
   outcome: Outcome | null = null;
+  /** Frozen payload accounting for the most recently completed or aborted transfer. */
+  summary: TransferSummary | null = null;
   stats: SenderStats = { acks: 0, badAcks: 0, dataShown: 0 };
   /** Set when the other device speaks a different protocol version (FR-C3). */
   versionMismatch = false;
@@ -49,7 +52,8 @@ export class SenderSession {
   private next = 0;
   private stateSince = 0;
   private lastProgress = 0;
-  private transmitStart = 0;
+  private transmitStart: number | null = null;
+  private transmitEnd: number | null = null;
 
   constructor(
     readonly file: SenderFile,
@@ -57,6 +61,7 @@ export class SenderSession {
     now: number,
   ) {
     if (file.bytes.length === 0) throw new Error("Empty files are not sent.");
+    if (file.bytes.length > MAX_FILE_BYTES) throw new Error("Files larger than 64 MiB are not supported.");
     if (opts.chunkSize < 1 || opts.chunkSize > 0xffff) throw new Error("chunkSize must fit u16.");
     this.t = { ...DEFAULT_TIMINGS, ...opts };
     this.chunkCount = Math.ceil(file.bytes.length / opts.chunkSize);
@@ -73,16 +78,18 @@ export class SenderSession {
     return this.state === "inviting" ? 0 : this.next;
   }
 
-  progress(now: number): Progress {
+  progress(now: number): TransferProgress {
     const bytes = Math.min(this.next * this.opts.chunkSize, this.file.bytes.length);
-    const done = this.state === "transmitting" || this.state === "awaitResult" ? bytes : 0;
-    return {
-      chunks: this.confirmed,
+    const active = this.state === "transmitting" || this.state === "awaitResult";
+    return transferProgress({
+      chunks: active ? this.next : 0,
       totalChunks: this.chunkCount,
-      bytes: done,
+      bytes: active ? bytes : 0,
       totalBytes: this.file.bytes.length,
-      ...rateAndEta(done, this.file.bytes.length, now - this.transmitStart),
-    };
+      startedAt: active ? this.transmitStart : null,
+      endedAt: active ? this.transmitEnd : null,
+      now,
+    });
   }
 
   onFrameDecoded(bytes: Uint8Array, now: number): void {
@@ -96,8 +103,12 @@ export class SenderSession {
     switch (this.state) {
       case "inviting":
         if (f.type === FrameType.Accept) {
+          this.summary = null;
+          this.outcome = null;
+          this.stats = { acks: 0, badAcks: 0, dataShown: 0 };
           this.state = "transmitting";
           this.stateSince = this.lastProgress = this.transmitStart = now;
+          this.transmitEnd = null;
           this.showChunk(0);
         }
         break;
@@ -112,6 +123,7 @@ export class SenderSession {
           if (this.next + 1 < this.chunkCount) this.showChunk(this.next + 1);
           else {
             this.next = this.chunkCount;
+            this.transmitEnd = now;
             this.state = "awaitResult";
             this.stateSince = now;
             this.frame = null; // blank screen while the receiver verifies
@@ -148,6 +160,7 @@ export class SenderSession {
   abort(reason: AbortReason, now: number): void {
     if (this.state !== "transmitting" && this.state !== "awaitResult") return;
     this.outcome = { kind: "aborted", reason, byPeer: false };
+    this.freezeSummary(this.outcome, now);
     this.state = "aborted";
     this.stateSince = now;
     this.frame = encodeControl({ type: FrameType.Abort, sessionId: this.sessionId, reason });
@@ -160,14 +173,16 @@ export class SenderSession {
     if (!f) return;
     this.stateSince = now;
     this.frame = null;
-    if (f.type === FrameType.Result) {
-      this.next = this.chunkCount;
-      this.state = "finished";
-      this.outcome = f.ok ? { kind: "success" } : { kind: "failed" };
-    } else {
-      this.state = "aborted";
-      this.outcome = { kind: "aborted", reason: f.reason, byPeer: true };
-    }
+      if (f.type === FrameType.Result) {
+        this.next = this.chunkCount;
+        this.transmitEnd ??= now;
+        this.state = "finished";
+        this.outcome = f.ok ? { kind: "success" } : { kind: "failed" };
+      } else {
+        this.state = "aborted";
+        this.outcome = { kind: "aborted", reason: f.reason, byPeer: true };
+      }
+      this.freezeSummary(this.outcome, now);
   }
 
   private invite(now: number): void {
@@ -178,6 +193,8 @@ export class SenderSession {
     this.state = "inviting";
     this.stateSince = now;
     this.next = 0;
+    this.transmitStart = null;
+    this.transmitEnd = null;
     this.frame = encodeControl({
       type: FrameType.Invite,
       sessionId: id,
@@ -199,5 +216,19 @@ export class SenderSession {
     });
     this.frameCrc = dataFrameCrc(this.frame);
     this.stats.dataShown++;
+  }
+
+  private freezeSummary(outcome: Outcome, now: number): void {
+    const bytes = Math.min(this.next * this.opts.chunkSize, this.file.bytes.length);
+    const end = this.transmitEnd ?? now;
+    this.summary = transferSummary(outcome, transferProgress({
+        chunks: this.next,
+        totalChunks: this.chunkCount,
+        bytes,
+        totalBytes: this.file.bytes.length,
+        startedAt: this.transmitStart,
+        endedAt: end,
+        now: end,
+      }));
   }
 }

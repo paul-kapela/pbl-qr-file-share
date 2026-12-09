@@ -26,20 +26,64 @@ export type Outcome =
   | { kind: "failed" }
   | { kind: "aborted"; reason: AbortReason; byPeer: boolean };
 
-export interface Progress {
+/** Payload-only transfer measurements. QR and ACK bytes never count as data. */
+export interface TransferProgress {
   chunks: number;
   totalChunks: number;
   bytes: number;
   totalBytes: number;
-  /** Bytes per second since the transfer started. */
-  bps: number;
+  percent: number;
+  /** Frozen at the last unique payload chunk for a completed transfer. */
+  elapsedMs: number;
+  /** Unique payload bytes per second. */
+  averageBps: number;
   /** Seconds left at the current rate, or null before there is a rate. */
   etaS: number | null;
+  complete: boolean;
 }
 
-export function rateAndEta(bytes: number, total: number, elapsedMs: number): { bps: number; etaS: number | null } {
-  const bps = elapsedMs > 0 ? (bytes * 1000) / elapsedMs : 0;
-  return { bps, etaS: bps > 0 ? (total - bytes) / bps : null };
+/** Kept after a terminal state even when session data must be discarded. */
+export interface TransferSummary {
+  readonly outcome: Outcome;
+  readonly progress: TransferProgress;
+}
+
+export interface ProgressInput {
+  chunks: number;
+  totalChunks: number;
+  bytes: number;
+  totalBytes: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  now: number;
+  complete?: boolean;
+}
+
+/** One accounting rule shared by sender and receiver. */
+export function transferProgress(input: ProgressInput): TransferProgress {
+  const complete = input.complete ?? (input.bytes === input.totalBytes && input.totalBytes > 0);
+  const end = input.endedAt ?? input.now;
+  const elapsedMs = input.startedAt === null ? 0 : Math.max(0, end - input.startedAt);
+  const averageBps = elapsedMs > 0 ? (input.bytes * 1000) / elapsedMs : 0;
+  return {
+    chunks: input.chunks,
+    totalChunks: input.totalChunks,
+    bytes: input.bytes,
+    totalBytes: input.totalBytes,
+    percent: input.totalBytes > 0 ? (input.bytes / input.totalBytes) * 100 : 0,
+    elapsedMs,
+    averageBps,
+    etaS: !complete && averageBps > 0 ? (input.totalBytes - input.bytes) / averageBps : null,
+    complete,
+  };
+}
+
+/** Snapshot values cannot drift while a terminal message remains on screen. */
+export function transferSummary(outcome: Outcome, progress: TransferProgress): TransferSummary {
+  return Object.freeze({
+    outcome: Object.freeze({ ...outcome }) as Outcome,
+    progress: Object.freeze({ ...progress }),
+  });
 }
 
 /** Plain-words abort message (FR-H4). */

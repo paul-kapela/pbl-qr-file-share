@@ -1,4 +1,5 @@
 import type { QRCodeErrorCorrectionLevel } from "qrcode";
+import type { TransferProgress, TransferSummary } from "./common";
 
 /** A screen-independent QR frame exposed by an M0 stream or future session. */
 export interface QrFrame {
@@ -6,7 +7,7 @@ export interface QrFrame {
   /** Changes only when the pixels to show change. */
   displayId: number;
   bytes: Uint8Array;
-  version: number;
+  version: number | undefined;
   ecl: QRCodeErrorCorrectionLevel;
   label: string;
 }
@@ -24,6 +25,8 @@ export interface EndpointStats {
   role: EndpointRole;
   status: "idle" | "running" | "waiting" | "done" | "error";
   detail: Readonly<Record<string, string | number>>;
+  progress?: TransferProgress;
+  summary?: TransferSummary | null;
 }
 
 /**

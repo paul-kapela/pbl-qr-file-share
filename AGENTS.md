@@ -19,9 +19,9 @@ If code and docs disagree, ask. Don't silently "fix" either one. When you change
 
 ## Current status
 
-- **M0 (one-way speed test) is built**: Send screen loops DATA frames. Receive screen decodes them and measures KB/s and frame loss.
-- **M1 (full protocol in simulation) is built**: all frame types with CRC (`src/protocol/frames.ts`), stop-and-wait sender/receiver sessions (`src/session/`), simulated camera link (`src/dev/sim.ts`), lossy-channel tests (`tests/session.test.ts`) and the **Loopback (dev)** page on the home screen.
-- **Not built yet**: wiring sessions to the real camera and screen (M2), PWA and deploy (M3). See `docs/design.md` §10.
+- **M0 speed-test helpers remain** for profile measurements, but the normal Send/Receive screens use M1.
+- **M1/M2 protocol path is built**: CRC-protected frames, stop-and-wait sender/receiver sessions, real camera/ZXing wiring in Send/Receive, and a development-only Loopback page that uses the same sessions and decoder worker with in-memory QR pixels.
+- **Not built yet**: PWA, deploy, and manual two-device M2 validation. See `docs/design.md` §10.
 - **Open question**: stop-and-wait runs at about 2.5–6 KB/s in simulation, below NFR-1. M2 measurements decide whether to batch ACKs (`docs/requirements.md` §8, design §11).
 - Real-device M0 measurements decide the default QR profile (`src/m0/profiles.ts`). Check with the team whether they exist before tuning speed.
 

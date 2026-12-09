@@ -1,6 +1,9 @@
 import { AbortReason, FrameType } from "../protocol/constants";
 import { decodeFrame, encodeControl, type InviteFrame } from "../protocol/frames";
-import { DEFAULT_TIMINGS, rateAndEta, type Outcome, type Progress, type Timings } from "./common";
+import { DEFAULT_TIMINGS, transferProgress, transferSummary, type Outcome, type TransferProgress, type TransferSummary, type Timings } from "./common";
+import { MAX_FILE_BYTES, MAX_QR_PAYLOAD_BYTES, MAX_RECEIVE_CHUNKS } from "./limits";
+
+export const MAX_RECEIVE_BYTES = MAX_FILE_BYTES;
 
 export type ReceiverState = "scanning" | "confirming" | "accepting" | "receiving" | "verifying" | "done" | "aborted";
 
@@ -28,6 +31,8 @@ export class ReceiverSession {
   /** The invite being confirmed or transferred. */
   offer: Offer | null = null;
   outcome: Outcome | null = null;
+  /** Frozen payload accounting retained even after partial bytes are discarded. */
+  summary: TransferSummary | null = null;
   stats: ReceiverStats = { dataRead: 0, repeats: 0, badCrc: 0 };
   /** Set when the other device speaks a different protocol version (FR-C3). */
   versionMismatch = false;
@@ -39,8 +44,10 @@ export class ReceiverSession {
   private receivedBytes = 0;
   private stateSince = 0;
   private lastData = 0;
-  private receiveStart = 0;
+  private receiveStart: number | null = null;
+  private receiveEnd: number | null = null;
   private file: Uint8Array | null = null;
+  private assembledFile: Uint8Array | null = null;
   /** Declined session IDs → when their invite was last seen. */
   private declined = new Map<number, number>();
 
@@ -53,16 +60,18 @@ export class ReceiverSession {
     return this.frame;
   }
 
-  progress(now: number): Progress {
+  progress(now: number): TransferProgress {
     const total = this.offer?.fileSize ?? 0;
     const bytes = this.receivedBytes;
-    return {
+    return transferProgress({
       chunks: this.received,
       totalChunks: this.offer?.chunkCount ?? 0,
       bytes,
       totalBytes: total,
-      ...rateAndEta(bytes, total, now - this.receiveStart),
-    };
+      startedAt: this.receiveStart,
+      endedAt: this.receiveEnd,
+      now,
+    });
   }
 
   /** The verified file, available in the done state after a matching checksum (FR-R7). */
@@ -73,12 +82,14 @@ export class ReceiverSession {
   /** All chunks joined, for hashing while verifying. */
   assembled(): Uint8Array | null {
     if (this.state !== "verifying" || !this.offer) return null;
+    if (this.assembledFile) return this.assembledFile;
     const out = new Uint8Array(this.offer.fileSize);
     let at = 0;
     for (const c of this.chunks) {
       out.set(c!, at);
       at += c!.length;
     }
+    this.assembledFile = out;
     return out;
   }
 
@@ -120,7 +131,7 @@ export class ReceiverSession {
     this.lastData = now;
     if (this.state === "accepting") {
       this.state = "receiving";
-      this.stateSince = this.receiveStart = now;
+      this.stateSince = now;
     }
     if (this.chunks[i]) this.stats.repeats++;
     else {
@@ -133,6 +144,7 @@ export class ReceiverSession {
       // Keep showing the last ACK while the caller hashes, so the sender leaves this chunk.
       this.state = "verifying";
       this.stateSince = now;
+      this.receiveEnd = now;
     }
   }
 
@@ -154,10 +166,20 @@ export class ReceiverSession {
 
   accept(now: number): void {
     if (this.state !== "confirming" || !this.offer) return;
+    if (!isConsistent({ type: FrameType.Invite, ...this.offer })) {
+      this.toScanning();
+      return;
+    }
     this.state = "accepting";
     this.stateSince = this.lastData = now;
+    this.receiveStart = now;
+    this.receiveEnd = null;
+    this.summary = null;
+    this.outcome = null;
+    this.stats = { dataRead: 0, repeats: 0, badCrc: 0 };
     this.chunks = new Array(this.offer.chunkCount);
     this.received = this.receivedBytes = 0;
+    this.assembledFile = null;
     this.frame = encodeControl({ type: FrameType.Accept, sessionId: this.offer.sessionId });
   }
 
@@ -188,6 +210,7 @@ export class ReceiverSession {
     this.file = ok ? this.assembled() : null;
     this.chunks = [];
     this.outcome = ok ? { kind: "success" } : { kind: "failed" };
+    this.freezeSummary(this.outcome, now);
     this.state = "done";
     this.stateSince = now;
     this.frame = encodeControl({ type: FrameType.Result, sessionId: this.offer.sessionId, ok });
@@ -205,25 +228,55 @@ export class ReceiverSession {
 
   private toAborted(outcome: Outcome, now: number, frame: Uint8Array | null): void {
     this.outcome = outcome;
+    this.freezeSummary(outcome, now);
     this.state = "aborted";
     this.stateSince = now;
     this.frame = frame;
     this.chunks = [];
     this.received = this.receivedBytes = 0;
+    this.receiveStart = null;
+    this.receiveEnd = null;
+    this.assembledFile = null;
   }
 
   private toScanning(): void {
     this.state = "scanning";
     this.offer = null;
+    this.outcome = null;
     this.frame = null;
     this.chunks = [];
     this.received = this.receivedBytes = 0;
+    this.receiveStart = null;
+    this.receiveEnd = null;
     this.file = null;
+    this.assembledFile = null;
+  }
+
+  private freezeSummary(outcome: Outcome, now: number): void {
+    if (!this.offer || this.receiveStart === null) return;
+    const end = this.receiveEnd ?? now;
+    this.summary = transferSummary(outcome, transferProgress({
+        chunks: this.received,
+        totalChunks: this.offer.chunkCount,
+        bytes: this.receivedBytes,
+        totalBytes: this.offer.fileSize,
+        startedAt: this.receiveStart,
+        endedAt: end,
+        now: end,
+      }));
   }
 }
 
 function isConsistent(f: InviteFrame): boolean {
-  return f.fileSize > 0 && f.chunkSize > 0 && f.chunkCount === Math.ceil(f.fileSize / f.chunkSize);
+  return (
+    f.fileSize > 0 &&
+    f.fileSize <= MAX_FILE_BYTES &&
+    f.chunkSize > 0 &&
+    f.chunkSize <= MAX_QR_PAYLOAD_BYTES &&
+    f.chunkCount > 0 &&
+    f.chunkCount <= MAX_RECEIVE_CHUNKS &&
+    f.chunkCount === Math.ceil(f.fileSize / f.chunkSize)
+  );
 }
 
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {

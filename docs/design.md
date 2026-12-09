@@ -79,11 +79,11 @@ Rules between layers:
 ```
 src/
   protocol/   frames.ts  crc32.ts  constants.ts
-  session/    sender.ts  receiver.ts  common.ts (timings, progress, outcome messages)
-  io/         camera.ts  decoder.worker.ts  qr-render.ts  wakelock.ts  file.ts
-  ui/         App.tsx  screens/*.tsx
-  dev/        sim.ts (simulated screen → camera link)  loopback.tsx (sender + receiver in one page)
-tests/        protocol.test.ts  session.test.ts  (lossy channel simulation)
+  session/    sender.ts  receiver.ts  common.ts  limits.ts
+  io/         camera.ts  decoder.worker.ts  pixel-decoder.ts  qr-render.ts  qr-spec.ts  wakelock.ts
+  ui/         App.tsx  SenderTest.tsx  ReceiverTest.tsx  SessionQr.tsx  TransferStats.tsx  useCameraLink.ts
+  dev/        sim.ts  link-impairment.ts  loopback/ (in-memory QR rendering and decoder transport)
+ tests/        protocol.test.ts  session.test.ts  loopback-m1.test.ts  link-impairment.test.ts
 ```
 
 ---
@@ -172,6 +172,15 @@ Declining shows nothing. The receiver remembers the declined `sessionId` so the 
 - The sender reads RESULT, shows success or failure for 2 s, then makes a new `sessionId` and INVITE for the same file (FR-S7).
 - The receiver shows RESULT until it sees an INVITE with a different session, or for 5 s. It stays on the result screen (with the download) until the user starts a new receive.
 
+### Transfer statistics
+
+- Progress counts **unique payload bytes only**. QR framing, ACK/control bytes, duplicate DATA frames, and SHA-256 verification time are excluded from goodput.
+- Sender timing starts when ACCEPT is decoded and ends on the final matching ACK (or RESULT if it completes that final chunk). Receiver timing starts when the user accepts and ends when the final unique DATA chunk is stored.
+- `averageBps = uniquePayloadBytes × 1000 / elapsedMs`. ETA is based on that average and disappears once the payload is complete.
+- The terminal payload duration and average are frozen in an in-memory summary for successful, failed, and aborted transfers. Receiver aborts still discard partial file bytes; the summary retains only counts and timings.
+- Session diagnostics reset when a new transfer is accepted. Sender and receiver report comparable local values, though the receiver may be one chunk ahead while its ACK is still unread.
+- Development Loopback delegates these values to the same sessions. Its Manual stepping mode labels timing as simulated: one step advances the logical clock by 33 ms.
+
 ---
 
 ## 6. State machines
@@ -241,6 +250,8 @@ With stop-and-wait each DATA frame stays on screen until it is acknowledged, so 
 
 These numbers are estimates. **Milestone 0 measures the real decode rates** and the M1 simulation (`src/dev/sim.ts`) gives about 4.5 KB/s for Fast at 120 ms screen → camera delay each way, and about 6 KB/s at 60 ms. Stop-and-wait does not reach NFR-1 (≥ 10 KB/s) on its own; see §11.
 
+The development-only Loopback page can inject camera imperfections independently in both directions. **Camera frames lost** defaults to 20% (a capture is skipped before ZXing); **Camera frames damaged** defaults to 2% (one bit is flipped after ZXing decodes bytes, so normal frame CRC validation rejects it). Both controls apply live to later captures and are reported separately from ZXing misses and worker busy drops.
+
 ---
 
 ## 9. Requirements coverage
@@ -266,7 +277,7 @@ These numbers are estimates. **Milestone 0 measures the real decode rates** and 
 |---|---|---|---|
 | **M0** | Prove throughput (biggest risk) | `protocol/frames` (DATA only), QR renderer, camera + decoder worker, a page that loops a test file one way and counts unique chunks decoded | Measured KB/s and frame-loss % per profile for laptop → phone and phone → laptop |
 | M1 | Full protocol in simulation | All frame types with CRC, stop-and-wait sender/receiver state machines, timeouts, Vitest lossy-channel tests, `dev/loopback` page | 10 MB transfers succeed in tests at 30% simulated loss. Timeout tests pass |
-| M2 | Real two-device transfer | Wire sessions to camera + display. Handshake, ACK, RESULT, ABORT | US-1 to US-6 pass manually on laptop ↔ phone |
+| M2 | Real two-device transfer | Wire sessions to camera + display. Handshake, ACK, RESULT, ABORT | Implemented; pending manual US-1 to US-6 validation on laptop ↔ phone |
 | M3 | Hardening + PWA | Wake lock, visibility abort, camera picker, profiles in settings, offline service worker, GitHub Pages deploy | Full requirements checklist. Phone ↔ phone measured |
 
 ---

@@ -8,4 +8,5 @@
 .debug-qr { display: block; width: 100%; aspect-ratio: 1; background: #fff; image-rendering: pixelated; }
 .debug-placeholder { display: grid; place-items: center; width: 100%; aspect-ratio: 1; padding: 24px; text-align: center; color: var(--muted); background: color-mix(in srgb, var(--bg) 70%, var(--card)); border: 2px dashed var(--border); border-radius: 8px; }
 .debug-label { min-height: 2.9em; margin: 10px 0 0; }
+.debug-confirm, .debug-step { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--card); }
 @media (max-width: 680px) { .debug-panes, .debug-stats-grid { grid-template-columns: 1fr; } }
